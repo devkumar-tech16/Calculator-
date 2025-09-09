@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""
+Full-featured safe Python calculator (CLI)
+- Safe expression evaluation using AST (no arbitrary eval).
+- Math functions and constants via the math module.
+- Memory slots (named), history, degree/radian mode.
+- Commands: help, history, ms, mr, mc, memlist, mode, clear, exit
+"""
+
+import ast
+import math
+import operator
+import readline   # nicer CLI editing on Unix; harmless on Windows
+
+# Allowed operators mapping
+_ALLOWED_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.LShift: operator.lshift,
+    ast.RShift: operator.rshift,
+    ast.BitOr: operator.or_,
+    ast.BitAnd: operator.and_,
+    ast.BitXor: operator.xor,
+}
+
+_ALLOWED_UNARYOPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+    ast.Invert: operator.invert,
+    ast.Not: operator.not_,
+}
+
+# Expose math module functions and constants safely
+_safe_names = {name: getattr(math, name) for name in dir(math) if not name.startswith("_")}
+# Add some helpful aliases / extras
+_safe_names.update({
+    "abs": abs,
+    "round": round,
+    "min": min,
+    "max": max,
+    "sum": sum,
+    "pi": math.pi,
+    "e": math.e,
+})
+
+class CalcEvaluator:
+    def __init__(self):
+        self.memory = {}       # named memory slots
+        self.history = []      # list of (expr, result or error)
+        self.deg_mode = False  # angle mode: False -> radians, True -> degrees
+
+        # Wrap trig functions to respect deg/rad mode
+        self._wrap_trig_functions()
+
+    def _wrap_trig_functions(self):
+        # replace sin, cos, tan and their inverses to account for degree mode
+        def _wrap(fn, inverse=False):
+            if inverse:
+                return lambda x: (math.degrees(fn(x)) if self.deg_mode else math.degrees(fn(x))) if False else None
+            return lambda x: fn(math.radians(x)) if self.deg_mode else fn(x)
+
+        # We'll dynamically handle deg mode inside evaluate by converting arguments if needed.
+        # Instead, keep math functions as-is and handle conversion of calls to sin/cos/tan/arcsin/arccos/arctan
+        pass
+
+    def eval(self, expr: str):
+        """
+        Safely evaluate an expression string and return result or raise Exception.
+        Supports variable names from memory and math functions/constants in _safe_names.
+        """
+        try:
+            tree = ast.parse(expr, mode='eval')
+            result = self._eval_node(tree.body)
+            self.history.append((expr, result))
+            return result
+        except Exception as e:
+            self.history.append((expr, f"Error: {e}"))
+            raise
+
+    def _get_name(self, name):
+        # Priority: memory slots -> safe names
+        if name in self.memory:
+            return self.memory[name]
+        if name in _safe_names:
+            return _safe_names[name]
+        raise NameError(f"name '{name}' is not defined")
+
+    def _eval_node(self, node):
+        # Literals (numbers)
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Num):          # for Python <3.8 compatibility
+            return node.n
+
+        # Variables / names
+        if isinstance(node, ast.Name):
+            return self._get_name(node.id)
+
+        # Binary operations
+        if isinstance(node, ast.BinOp):
+            left = self._eval_node(node.left)
+            right = self._eval_node(node.right)
+            op_type = type(node.op)
+            if op_type in _ALLOWED_BINOPS:
+                return _ALLOWED_BINOPS[op_type](left, right)
+            raise TypeError(f"unsupported binary operator {op_type}")
+
+        # Unary operations
+        if isinstance(node, ast.UnaryOp):
+            operand = self._eval_node(node.operand)
+            op_type = type(node.op)
+            if op_type in _ALLOWED_UNARYOPS:
+                return _ALLOWED_UNARYOPS[op_type](operand)
+            raise TypeError(f"unsupported unary operator {op_type}")
+
+        # Function calls
+        if isinstance(node, ast.Call):
+            # Only allow simple function calls (no keyword args, no starargs)
+            if node.keywords:
+                raise TypeError("keyword arguments not supported")
+            if not isinstance(node.func, ast.Name):
+                raise TypeError("only direct function calls allowed")
+            func_name = node.func.id
+            func = self._get_name(func_name)
+
+            # Evaluate args
+            args = [self._eval_node(a) for a in node.args]
+
+            # Handle degree mode for trig functions explicitly
+            if func_name in ("sin", "cos", "tan"):
+                if self.deg_mode and len(args) == 1:
+                    args = [math.radians(args[0])]
+            if func_name in ("asin", "acos", "atan"):
+                # inverse trig: results in radians by math; convert to degrees if deg_mode True
+                res = func(*args)
+                return math.degrees(res) if self.deg_mode else res
+
+            return func(*args)
+
+        # Subscript (e.g., allow sequences? not needed) -> reject
+        if isinstance(node, ast.Subscript):
+            raise TypeError("subscript not supported")
+
+        # Attribute access (like os.system) -> reject
+        if isinstance(node, ast.Attribute):
+            raise TypeError("attribute access not allowed")
+
+        # Bool operations
+        if isinstance(node, ast.BoolOp):
+            vals = [self._eval_node(v) for v in node.values]
+            if isinstance(node.op, ast.And):
+                return all(vals)
+            if isinstance(node.op, ast.Or):
+                return any(vals)
+            raise TypeError("unsupported boolean operation")
+
+        # Compare
+        if isinstance(node, ast.Compare):
+            left = self._eval_node(node.left)
+            results = []
+            for op, comp in zip(node.ops, node.comparators):
+                right = self._eval_node(comp)
+                if isinstance(op, ast.Eq):
+                    results.append(left == right)
+                elif isinstance(op, ast.NotEq):
+                    results.append(left != right)
+                elif isinstance(op, ast.Lt):
+                    results.append(left < right)
+                elif isinstance(op, ast.LtE):
+                    results.append(left <= right)
+                elif isinstance(op, ast.Gt):
+                    results.append(left > right)
+                elif isinstance(op, ast.GtE):
+                    results.append(left >= right)
+                else:
+                    raise TypeError("unsupported comparison")
+                left = right
+            return all(results)
+
+        raise TypeError(f"Unsupported expression: {ast.dump(node)}")
+
+    # Memory helpers
+    def mem_store(self, name: str, value):
+        self.memory[name] = value
+
+    def mem_recall(self, name: str):
+        if name in self.memory:
+            return self.memory[name]
+        raise KeyError(f"memory slot '{name}' not found")
+
+    def mem_clear(self, name: str):
+        if name in self.memory:
+            del self.memory[name]
+        else:
+            raise KeyError(f"memory slot '{name}' not found")
+
+    def mem_list(self):
+        return dict(self.memory)
+
+    def clear_history(self):
+        self.history.clear()
+
+# ---------- CLI ----------
+
+WELCOME = """
+Full Python Calculator — safe and friendly.
+Type mathematical expressions, or commands. Examples:
+  2+2
+  sin(pi/2)
+  sqrt(16) + log(100, 10)
+Commands:
+  help                 show this help
+  history              show calculation history
+  ms <name> <expr>     store (memory set) name = expr  (e.g. ms a 3+4)
+  mr <name>            recall memory value
+  mc <name>            clear memory slot
+  memlist              list all memory slots
+  mode deg|rad         switch angle mode (degrees/radians). Default radians.
+  clear                clear history
+  exit                 quit
+Notes:
+  - Available math functions/constants: any from Python's math module (sin, cos, tan, sqrt, log, pi, e, etc.)
+  - In degree mode, sin(30) means 30 degrees.
+Enjoy — type an expression:
+"""
+
+def repl():
+    calc = CalcEvaluator()
+    print(WELCOME)
+    while True:
+        try:
+            raw = input("calc> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nGoodbye.")
+            break
+
+        if not raw:
+            continue
+
+        parts = raw.split(maxsplit=2)
+        cmd = parts[0].lower()
+
+        # Commands
+        if cmd == "help":
+            print(WELCOME)
+            continue
+
+        if cmd == "exit" or cmd == "quit":
+            print("Bye — take care!")
+            break
+
+        if cmd == "history":
+            if not calc.history:
+                print("(no history yet)")
+            else:
+                for i, (expr, res) in enumerate(calc.history, 1):
+                    print(f"{i}: {expr}  ->  {res}")
+            continue
+
+        if cmd == "ms":   # store memory: ms name expr
+            if len(parts) < 3:
+                print("Usage: ms <name> <expression>")
+                continue
+            name = parts[1]
+            expr = raw.split(None, 2)[2]  # preserve expression exactly
+            try:
+                value = calc.eval(expr)
+                calc.mem_store(name, value)
+                print(f"Stored {name} = {value}")
+            except Exception as e:
+                print("Error storing memory:", e)
+            continue
+
+        if cmd == "mr":
+            if len(parts) != 2:
+                print("Usage: mr <name>")
+                continue
+            name = parts[1]
+            try:
+                val = calc.mem_recall(name)
+                print(f"{name} = {val}")
+            except KeyError as e:
+                print(e)
+            continue
+
+        if cmd == "mc":
+            if len(parts) != 2:
+                print("Usage: mc <name>")
+                continue
+            name = parts[1]
+            try:
+                calc.mem_clear(name)
+                print(f"Cleared memory slot '{name}'")
+            except KeyError as e:
+                print(e)
+            continue
+
+        if cmd == "memlist":
+            mems = calc.mem_list()
+            if not mems:
+                print("(no memory slots)")
+            else:
+                for k, v in mems.items():
+                    print(f"{k} = {v}")
+            continue
+
+        if cmd == "mode":
+            if len(parts) != 2:
+                print("Usage: mode deg|rad")
+                continue
+            m = parts[1].lower()
+            if m in ("deg", "degree", "degrees"):
+                calc.deg_mode = True
+                print("Angle mode: degrees")
+            elif m in ("rad", "radian", "radians"):
+                calc.deg_mode = False
+                print("Angle mode: radians")
+            else:
+                print("Unknown mode. Use 'deg' or 'rad'.")
+            continue
+
+        if cmd == "clear":
+            calc.clear_history()
+            print("History cleared.")
+            continue
+
+        # Otherwise, treat as expression to evaluate
+        try:
+            result = calc.eval(raw)
+            # Format large floats cleanly
+            if isinstance(result, float):
+                # strip trailing zeros
+                s = f"{result:.12g}"
+                print(s)
+            else:
+                print(result)
+        except Exception as e:
+            print("Error:", e)
+
+if __name__ == "__main__":
+    repl()
